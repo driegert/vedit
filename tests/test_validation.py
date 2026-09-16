@@ -82,6 +82,15 @@ BAD_SPECS = [
     ("ebu target above -5",       lambda m: {"audio": {"normalize": "ebu", "target": -2}}),
     ("unknown normalizer",        lambda m: {"audio": {"normalize": "rms"}}),
     ("unknown audio key",         lambda m: {"audio": {"normalize": "ebu", "loud": True}}),
+    # --- crop (the fixture is 640x360) ---
+    ("odd crop width",            lambda m: {"crop": {"x": 0, "y": 0, "w": 401, "h": 280}}),
+    ("odd crop offset",           lambda m: {"crop": {"x": 101, "y": 0, "w": 400, "h": 280}}),
+    ("crop past the right edge",  lambda m: {"crop": {"x": 400, "y": 0, "w": 400, "h": 280}}),
+    ("crop missing h",            lambda m: {"crop": {"x": 0, "y": 0, "w": 400}}),
+    ("unknown crop key",          lambda m: {"crop": {"x": 0, "y": 0, "w": 400, "h": 280,
+                                                      "width": 400}}),
+    ("crop width below 16",       lambda m: {"crop": {"x": 0, "y": 0, "w": 10, "h": 280}}),
+    ("crop x as a percentage",    lambda m: {"crop": {"x": "10%", "y": 0, "w": 400, "h": 280}}),
 ]
 
 

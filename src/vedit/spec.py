@@ -15,9 +15,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import VeditError
+from .geometry import Rect
 from .media import MediaInfo
 
-TOP_LEVEL_KEYS = {"cuts", "speed", "slides", "text", "chapters", "chapter_titles", "toc_card", "audio", "notes"}
+TOP_LEVEL_KEYS = {"cuts", "speed", "slides", "text", "chapters", "chapter_titles", "toc_card",
+                  "audio", "crop", "notes"}
+CROP_KEYS = {"x", "y", "w", "h"}
+MIN_CROP = 16      # pixels: anything smaller is a mistake, not a framing choice
 SPEED_KEYS = {"range", "factor", "label"}      # "label" is optional
 SPEED_REQUIRED = {"range", "factor"}
 SLIDE_KEYS = {"at", "seconds", "text", "image", "background", "color", "font_size"}
@@ -56,6 +60,60 @@ def _color(value, *, where: str) -> str:
             f'a hex value ("#204060"), optionally with an alpha ("black@0.5").'
         )
     return text
+
+
+def _pixels(value, *, where: str, low: int, high: int) -> int:
+    """A whole number of pixels; 12.0 is fine, 12.5 is not, and booleans are not numbers."""
+    if isinstance(value, bool):
+        raise VeditError(f"{where}: expected a pixel value, got a boolean")
+    if isinstance(value, str) and value.strip().endswith("%"):
+        # `vedit still` takes percentages; this key is pasted from `vedit probe`,
+        # which prints whole pixels, so a percentage here is a copy of the wrong thing.
+        raise VeditError(
+            f"{where}: percentages are not accepted here (got {value!r}); "
+            f"give whole source pixels, as `vedit probe` prints them"
+        )
+    number = _number(value, where=where)
+    if number != int(number):
+        raise VeditError(f"{where}: must be a whole number (got {value!r})")
+    if not low <= number <= high:
+        raise VeditError(f"{where}: must be between {low} and {high} (got {value!r})")
+    return int(number)
+
+
+def _crop(value, info: MediaInfo) -> Rect:
+    """The rectangle of SOURCE pixels the finished video keeps."""
+    if not isinstance(value, dict):
+        raise VeditError(
+            f'crop: expected an object like {{"x": 0, "y": 68, "w": 1674, "h": 944}}, '
+            f"got {value!r}"
+        )
+    _reject_unknown(value, CROP_KEYS, where="crop")
+    missing = CROP_KEYS - set(value)
+    if missing:
+        raise VeditError(f'crop: missing {sorted(missing)}; give "x", "y", "w" and "h" '
+                         f"in source pixels")
+
+    x = _pixels(value["x"], where="crop.x", low=0, high=info.width)
+    y = _pixels(value["y"], where="crop.y", low=0, high=info.height)
+    w = _pixels(value["w"], where="crop.w", low=MIN_CROP, high=info.width)
+    h = _pixels(value["h"], where="crop.h", low=MIN_CROP, high=info.height)
+    # libx264 writing yuv420p cannot encode an odd dimension, and ffmpeg's failure
+    # for it names the filtergraph rather than the spec key that caused it. An odd
+    # OFFSET is worse: the crop filter silently moves it down to the chroma grid
+    # (crop=32:32:11:7 and crop=32:32:10:6 give byte-identical output), so the video
+    # would come out a pixel off from what was asked, with no warning.
+    for key, size in (("x", x), ("y", y), ("w", w), ("h", h)):
+        if size % 2:
+            raise VeditError(
+                f"crop.{key}: must be an even number (the encoder's colour grid is "
+                f"2x2 pixels; got {size}, use {size - 1})"
+            )
+    if x + w > info.width:
+        raise VeditError(f"crop: x+w = {x + w} runs past the {info.width}-pixel-wide frame")
+    if y + h > info.height:
+        raise VeditError(f"crop: y+h = {y + h} runs past the {info.height}-pixel-tall frame")
+    return Rect(x, y, w, h)
 
 
 def parse_time(value, info: MediaInfo, *, where: str) -> float:
@@ -205,6 +263,7 @@ class EditSpec:
     chapters: list[Chapter] = field(default_factory=list)
     toc_card: TocCard | None = None
     audio: Audio = field(default_factory=Audio)
+    crop: Rect | None = None      # SOURCE pixels, applied once in the finishing pass
 
 
 def load(path: str | Path, info: MediaInfo) -> EditSpec:
@@ -224,6 +283,9 @@ def from_dict(raw, info: MediaInfo, *, origin: str = "spec") -> EditSpec:
     _reject_unknown(raw, TOP_LEVEL_KEYS, where=origin)
 
     spec = EditSpec()
+
+    if raw.get("crop") is not None:
+        spec.crop = _crop(raw["crop"], info)
 
     for index, item in enumerate(_items(raw, "cuts")):
         spec.cuts.append(_range(item, info, where=f"cuts[{index}]"))

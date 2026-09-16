@@ -11,9 +11,9 @@ from pathlib import Path
 threading_event = threading.Event()   # `vedit review --serve` parks the main thread on it
 
 from . import VeditError, __version__
-from . import (ground, media, ocr, render, review as review_mod, sheet as sheet_mod,
-               snippet as snippet_mod, spec as spec_mod, still as still_mod,
-               transcribe as transcribe_mod)
+from . import (ground, layout as layout_mod, media, ocr, render, review as review_mod,
+               sheet as sheet_mod, snippet as snippet_mod, spec as spec_mod,
+               still as still_mod, transcribe as transcribe_mod)
 
 EXAMPLE = {
     "cuts": [["0:00", "1:30"], ["14:05", "end"]],
@@ -66,6 +66,8 @@ def _build_parser() -> argparse.ArgumentParser:
     probe_cmd = sub.add_parser("probe", help="print a video's duration and format")
     probe_cmd.add_argument("video")
     probe_cmd.add_argument("--json", action="store_true", help="emit JSON")
+    probe_cmd.add_argument("--no-layout", action="store_true",
+                           help="skip border/side-panel detection")
 
     stt = sub.add_parser("transcribe",
                          help="write a timestamped transcript, for proposing chapters")
@@ -371,14 +373,38 @@ def _cmd_transcribe(args) -> int:
     return 0
 
 
+def _layout_json(detected: layout_mod.Layout | None) -> dict | None:
+    if detected is None:
+        return None
+    c = detected.content
+    return {
+        "content": {"x": c.x, "y": c.y, "w": c.w, "h": c.h},
+        "borders": dict(detected.borders),
+        "items": dict(detected.items),
+    }
+
+
+def _border_text(borders: dict[str, int], items: dict[str, bool]) -> str:
+    """'top 68 px, right 246 px, bottom 68 px; small items in the right and bottom strips'."""
+    sides = [side for side in ("left", "top", "right", "bottom") if borders.get(side, 0) > 0]
+    text = ", ".join(f"{side} {borders[side]} px" for side in sides)
+    busy = [side for side in sides if items.get(side)]
+    if busy:
+        text += (f"; small items in the {' and '.join(busy)} "
+                 f"strip{'s' if len(busy) > 1 else ''} (a participant tile? a name label?)")
+    return text
+
+
 def _cmd_probe(args) -> int:
     info = media.probe(args.video)
+    detected = None if args.no_layout else layout_mod.detect(info)
     if args.json:
         print(json.dumps({
             "path": str(info.path), "duration": round(info.duration, 3),
             "fps": float(info.fps), "width": info.width, "height": info.height,
             "frames": info.total_frames, "has_audio": info.has_audio,
             "sample_rate": info.sample_rate, "channels": info.channels,
+            "layout": _layout_json(detected),
         }, indent=2))
     else:
         minutes, seconds = divmod(info.duration, 60)
@@ -386,6 +412,11 @@ def _cmd_probe(args) -> int:
         print(f"  duration  {info.duration:.2f}s  ({int(minutes)}:{seconds:05.2f})")
         print(f"  video     {info.width}x{info.height} @ {float(info.fps):g}fps  {info.pix_fmt}")
         print(f"  audio     {str(info.channels) + 'ch @ ' + str(info.sample_rate) + 'Hz' if info.has_audio else 'none'}")
+        if detected is not None:
+            c = detected.content
+            print(f"  layout    picture {c.w}x{c.h} at {c.x},{c.y}; black outside it: "
+                  f"{_border_text(detected.borders, detected.items)}")
+            print(f"  crop      {json.dumps({'x': c.x, 'y': c.y, 'w': c.w, 'h': c.h})}")
     return 0
 
 

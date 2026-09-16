@@ -15,6 +15,7 @@ Strategy, and why it is shaped this way:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -26,7 +27,8 @@ import tempfile
 from pathlib import Path
 
 from . import VeditError
-from .media import MediaInfo, auto_editor, duration_of, ffmpeg, run
+from .geometry import Rect
+from .media import MediaInfo, auto_editor, duration_of, ffmpeg, probe, run
 from .spec import Audio, EditSpec, Overlay, Slide
 
 # auto-editor understands only a small set of encoder flags; -preset and -crf are
@@ -289,6 +291,18 @@ def check_timeline(spec: EditSpec, info: MediaInfo) -> None:
     _chapter_marks(spec, info)
 
 
+def view_of(spec: EditSpec, info: MediaInfo) -> MediaInfo:
+    """The frame the viewer ends up with: the crop rectangle, or the whole source.
+
+    Anything whose size drives layout — a caption's margin, a slide's font size,
+    the letterbox target — is sized against this, so a crop that throws away a
+    black participant panel does not leave the text laid out around it.
+    """
+    if spec.crop is None:
+        return info
+    return dataclasses.replace(info, width=spec.crop.w, height=spec.crop.h)
+
+
 def _overlay_filters(spec: EditSpec, info: MediaInfo, workdir: Path) -> list[str]:
     """One drawtext per floating label, switched on for its stretches of output time."""
     margin = max(20, info.height // 12)
@@ -352,31 +366,44 @@ def _render_span(info: MediaInfo, spec: EditSpec, start: int, stop: int,
     return dest
 
 
-def _render_slide(slide: Slide, ref: MediaInfo, dest: Path, workdir: Path) -> Path:
-    """Render one slide as a clip matching the reference stream parameters."""
+def _render_slide(slide: Slide, ref: MediaInfo, dest: Path, workdir: Path,
+                  crop: Rect | None = None) -> Path:
+    """Render one slide as a clip matching the reference stream parameters.
+
+    With a crop the slide's content is built at the CROP's size and padded out to
+    the source size at the crop's offset: every concatenated piece must still be a
+    source-sized frame for the stream copy, and the finishing crop then cuts this
+    slide's own region — never the padding — back out.
+    """
     fps = float(ref.fps)
+    width = crop.w if crop is not None else ref.width
+    height = crop.h if crop is not None else ref.height
     if slide.image is not None:
         inputs = ["-loop", "1", "-i", str(slide.image)]
         filters = (
-            f"scale={ref.width}:{ref.height}:force_original_aspect_ratio=decrease,"
-            f"pad={ref.width}:{ref.height}:(ow-iw)/2:(oh-ih)/2:{slide.background},"
-            f"format={ref.pix_fmt}"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:{slide.background},"
         )
+        if crop is not None:
+            filters += f"pad={ref.width}:{ref.height}:{crop.x}:{crop.y}:{slide.background},"
+        filters += f"format={ref.pix_fmt}"
     else:
         # A text file sidesteps drawtext's escaping rules entirely, so slide text may
         # contain colons, quotes and newlines. expansion=none is still required, or
         # drawtext would evaluate %{...} sequences in the text as its own directives.
         text_file = workdir / f"{dest.stem}.txt"
         text_file.write_text(slide.text or "")
-        size = slide.font_size or max(24, ref.height // 10)
+        size = slide.font_size or max(24, height // 10)
         inputs = ["-f", "lavfi", "-i",
-                  f"color=c={slide.background}:s={ref.width}x{ref.height}"
+                  f"color=c={slide.background}:s={width}x{height}"
                   f":r={fps:g}:d={slide.seconds}"]
         filters = (
             f"drawtext=textfile={text_file}:expansion=none:fontsize={size}"
             f":fontcolor={slide.color}:x=(w-tw)/2:y=(h-th)/2:line_spacing=12,"
-            f"format={ref.pix_fmt}"
         )
+        if crop is not None:
+            filters += f"pad={ref.width}:{ref.height}:{crop.x}:{crop.y}:color={slide.background},"
+        filters += f"format={ref.pix_fmt}"
 
     cmd = [ffmpeg(), "-y", "-v", "error", *inputs]
     if ref.has_audio:
@@ -506,7 +533,12 @@ def _finish(source: Path, out: Path, info: MediaInfo, spec: EditSpec,
     Each of these is optional; whatever is not requested is stream-copied, so a
     spec that asks for none of them never reaches here at all.
     """
-    filters = _overlay_filters(spec, info, workdir)
+    labels = _overlay_filters(spec, view_of(spec, info), workdir)
+    # The crop runs FIRST so every drawtext expression below it (w, h, tw, th) sees
+    # the cropped frame; the slides were padded to the source size for the concat,
+    # and this is where that padding comes back off.
+    filters = ([f"crop={spec.crop.w}:{spec.crop.h}:{spec.crop.x}:{spec.crop.y}"]
+               if spec.crop is not None else []) + labels
     normalize = spec.audio.normalize != "none" and info.has_audio
 
     cmd = [ffmpeg(), "-y", "-v", "error", "-i", str(source)]
@@ -515,7 +547,11 @@ def _finish(source: Path, out: Path, info: MediaInfo, spec: EditSpec,
                                           workdir / "chapters.txt"))]
 
     if filters:
-        _log(f"burning in {len(filters)} floating label(s)...", quiet=quiet)
+        if spec.crop is not None:
+            _log(f"cropping to {spec.crop.w}x{spec.crop.h} at "
+                 f"{spec.crop.x},{spec.crop.y}...", quiet=quiet)
+        if labels:
+            _log(f"burning in {len(labels)} floating label(s)...", quiet=quiet)
         cmd += ["-vf", ",".join(filters), *FF_ENCODE, "-pix_fmt", info.pix_fmt]
     else:
         cmd += ["-c:v", "copy"]
@@ -545,6 +581,10 @@ def plan(spec: EditSpec, info: MediaInfo) -> list[str]:
         f"@ {float(info.fps):g}fps  {info.duration:.2f}s "
         f"({'audio ' + str(info.channels) + 'ch' if info.has_audio else 'no audio'})"
     ]
+    if spec.crop is not None:
+        crop = spec.crop
+        lines.append(f"crop       x {crop.x} y {crop.y} w {crop.w} h {crop.h}   "
+                     f"({info.width}x{info.height} -> {crop.w}x{crop.h})")
     for start, stop in spec.cuts:
         lines.append(f"cut        {start:8.2f}s -> {stop:8.2f}s   (removes {stop - start:.2f}s)")
     for factor, start, stop in spec.speeds:
@@ -568,7 +608,7 @@ def plan(spec: EditSpec, info: MediaInfo) -> list[str]:
         lines.append(f"audio      normalize {spec.audio.normalize} to "
                      f"{spec.audio.target:g} {'LUFS' if spec.audio.normalize == 'ebu' else 'dBTP'}")
     if not (spec.cuts or spec.speeds or spec.slides or spec.overlays
-            or spec.chapters or spec.audio.normalize != "none"):
+            or spec.chapters or spec.crop is not None or spec.audio.normalize != "none"):
         lines.append("(the spec requests no changes)")
 
     # Cuts win over speed ramps, so only the un-cut part of a ramp saves any time.
@@ -619,6 +659,14 @@ def render(info: MediaInfo, spec: EditSpec, out: Path, *,
                 f"the render measures {actual:.2f}s but the plan estimated {expected:.2f}s; "
                 f"refusing to install it — this is a bug in vedit, not in the spec"
             )
+        view = view_of(spec, info)
+        staged = probe(staging)
+        if (staged.width, staged.height) != (view.width, view.height):
+            raise VeditError(
+                f"the render measures {staged.width}x{staged.height} but should be "
+                f"{view.width}x{view.height}; refusing to install it — this is a bug "
+                f"in vedit, not in the spec"
+            )
         os.replace(staging, out)
     finally:
         staging.unlink(missing_ok=True)
@@ -626,7 +674,7 @@ def render(info: MediaInfo, spec: EditSpec, out: Path, *,
 
 
 def _needs_finishing(spec: EditSpec, info: MediaInfo) -> bool:
-    return bool(spec.overlays or spec.chapters) or (
+    return bool(spec.overlays or spec.chapters) or spec.crop is not None or (
         spec.audio.normalize != "none" and info.has_audio)
 
 
@@ -658,10 +706,11 @@ def _assemble(info: MediaInfo, spec: EditSpec, out: Path, workdir: Path,
     """Render every span and slide, then join them."""
     pieces: list[Path] = []
 
+    view = view_of(spec, info)
     if spec.toc_card is not None:
         _log("rendering the contents card...", quiet=quiet)
-        pieces.append(_render_slide(_toc_slide(spec, info), info,
-                                    workdir / "toc.mkv", workdir))
+        pieces.append(_render_slide(_toc_slide(spec, view), info,
+                                    workdir / "toc.mkv", workdir, crop=spec.crop))
 
     points = sorted({info.frame_at(s.at) for s in spec.slides})
     index = 0
@@ -680,7 +729,8 @@ def _assemble(info: MediaInfo, spec: EditSpec, out: Path, workdir: Path,
                                        if info.frame_at(s.at) == point):
             _log(f"rendering slide at {slide.at:.2f}s ({slide.label})...", quiet=quiet)
             pieces.append(_render_slide(
-                slide, info, workdir / f"slide{point:09d}_{number}.mkv", workdir))
+                slide, info, workdir / f"slide{point:09d}_{number}.mkv", workdir,
+                crop=spec.crop))
         previous = point
 
     if not pieces:

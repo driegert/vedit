@@ -8,7 +8,7 @@ tool's raw CLI.
 ## Quick Reference
 
 ```bash
-vedit probe lecture.mp4                                  # duration, fps, resolution, audio
+vedit probe lecture.mp4                                  # duration, fps, resolution, audio; black borders / a Teams side panel + the crop to paste
 vedit example                                            # print a starter spec
 vedit apply lecture.mp4 edits.json -o out.mp4 --dry-run  # resolve times, estimate, no render
 vedit apply lecture.mp4 edits.json -o out.mp4            # render
@@ -35,10 +35,11 @@ vedit/
   src/vedit/
     __init__.py     # VeditError — message is safe to show verbatim to an agent
     media.py        # tool discovery (prefers sys.prefix/bin), ffprobe, MediaInfo
-    spec.py         # JSON spec parsing + strict validation, time parsing
+    spec.py         # JSON spec parsing + strict validation, time parsing (incl. the `crop` rectangle)
     render.py       # the pipeline: spans, slides, concat
     transcribe.py   # `vedit transcribe`: faster-whisper server, sentence timestamps
-    geometry.py     # Rect, shared by still (what is drawn) and ocr (what was read)
+    geometry.py     # Rect, shared by still (what is drawn), ocr (what was read), spec/layout (the crop)
+    layout.py       # `vedit probe`'s border / side-panel detection: the picture rectangle and what is outside it
     ocr.py          # tesseract passes, line grouping, the strict matcher, locate() for text anchors, the dump
     ground.py       # the advisory check on hand-placed (x/y) boxes: does the outline cover the label's text?
     sheet.py        # `vedit sheet`: a labelled contact sheet of several moments
@@ -91,6 +92,8 @@ Also established empirically, and just as expensive to rediscover:
 | `drawtext` runs before `crop`, so a label clamped to the *frame* can be cropped off | Label placement in `_label_filters` clamps to the crop rectangle when there is one |
 | `ffprobe` gives a JPEG a 0.04 s duration (`image2`) but a PNG/WebP/BMP (`*_pipe`) none at all | `media.probe(still=True)` lets a missing duration through for pictures and sets `MediaInfo.is_image` from the format name — checked on JPEG only at first, and every PNG *output* failed its post-render measurement (Codex caught it) |
 | `-ss T` returns the first frame whose time is **≥ T** (0.11 s at 30 fps is frame 4, not 3) | `still.py` resolves `at` to a frame index up front, refuses a time inside the last frame (no frame follows it — ffmpeg would write nothing), and seeks half a frame early so a rounding error cannot skip a frame |
+| `scale=iw:1:flags=area` / `scale=1:ih:flags=area` do **not** average an axis away — swscale's area filter has a capped tap count, so a collapse to one pixel *subsamples*: a 20-row white bar in 360 rows came back 0.0 (true 0.056), a 60-column bar in 1920 came back 0.0 (true 0.031); an intermediate size (`scale=iw:64,scale=iw:1`) is still a third off | `layout.py` never asks swscale to average: one thresholded gray frame per sample, column and row sums in Python over the raw bytes (~3 ms at 1080p, exact). Do not reuse the scale trick for any profile |
+| `crop=w:h:x:y` on yuv420p silently moves an odd `x`/`y` down to the chroma grid (`crop=32:32:11:7` and `crop=32:32:10:6` are byte-identical) | `spec._crop` requires all four values even, naming the key; `layout.content_rect` snaps its rectangle to even before printing it, so a pasted probe result always passes |
 
 The STT endpoint is `http://lilripper:8552/v1/audio/transcriptions` (faster-whisper
 `large-v3`, CUDA, int8_float16), overridable with `VEDIT_STT_URL`. `/api/transcribe` is the
@@ -145,6 +148,54 @@ source is refused. `still` does the same with the output size.
 
 Spec validation is deliberately strict — a silently ignored malformed entry produces a
 plausible-looking video that is not what was asked for. Prefer a clear error naming the key.
+
+**Crop (2026-09-16).** Top-level `"crop": {"x","y","w","h"}` in source pixels, all even.
+Dave's case: a Teams recording of a lecture keeps the shared screen letterboxed with a black
+participant column on the right, and the whole thing should just go. Design: auto-editor
+keeps working on the full source (its ranges are source frames and it must not learn about
+the crop); the crop is applied **once, in the finishing pass, first in the `-vf` chain**, so
+every drawtext after it sees the cropped `w`/`h`; slides and the contents card are rendered
+at the crop's size and **padded back to the source size at (x,y)** with their own background
+(`_render_slide(crop=)`), so every concatenated piece is still source-sized for the stream
+copy and the finishing crop cuts the slide's own region back out; everything whose size
+drives layout — caption margin and font, slide font, the letterbox target, the card's font —
+is sized from `view_of()` (a `dataclasses.replace` of `MediaInfo` at the crop's size).
+`_needs_finishing` counts a crop, so a crop-only spec re-encodes (libx264 `-crf 20`) where it
+used to stream-copy — the skill says so. `render()` probes the staged file and refuses a
+size mismatch the way it refuses a duration mismatch; `plan()` prints
+`crop x y w h (1920x1080 -> 1674x944)`. Builder A's own catch this round: `crop` snaps odd
+offsets silently (table above), hence the even rule on all four.
+Tests: `tests/test_crop.py` — exact size and frame count, corner pixels against the source,
+an image slide letterboxed *inside* the crop (x=370 is the pixel that fails when the slide
+is sized from the source instead; the contract's own samples did not discriminate), a red
+text slide filling both corners (proves the crop landed on the colour source, not the pad),
+a caption placed against the cropped bottom, card + chapters, crop + normalisation, the plan
+line, the full-frame crop; plus seven `BAD_SPECS`.
+
+**Layout detection (`layout.py`, 2026-09-16).** `vedit probe` samples 12 frames between 5 % and
+95 % of the duration, thresholds each at gray > 20 (Teams' background measures 0; dark-theme
+editors sit at 30+), averages the per-column and per-row non-black fractions, and takes the
+picture to be the longest run ≥ 0.3 on each axis (the participant tile peaks at 0.13 of its
+column; the picture sits at 0.87–1.0), even-snapped; nothing is reported when the run covers
+≥ 97 % of both axes or < 50 % of either. Each border strip is flagged `items` when its mean
+fraction exceeds 0.005 — a tile, a name label. Output: a `layout` line and a copy-pasteable
+`crop` line; `--json` gets `layout` (or null); `--no-layout` skips it. Measured: the 58-minute
+1920x1080 Teams recording gives `0,68 1674x944` in 2.8 s; a full-frame screencast gives no
+line. Known near-misses on real recordings, by design left to the model's frame check (the
+skill makes it look at the strip before offering the crop): a black OneNote canvas with the
+toolbar running across the margins (columns 0.11 < 0.3, so the margins read as border), and a
+mac screen recorded letterboxed with a dark wallpaper (the run starts inside the picture,
+so the crop's top edge lands on the menu bar). `detect` never raises. Tests:
+`tests/test_layout.py` — `content_rect` on hand-built profiles (snapping, the two cut-offs,
+all-zero), a synthetic Teams fixture (`media.teams`: 520x300 picture at (0,30) in 640x360,
+a gray tile in the right strip, a white label in the bottom one) reporting the exact
+rectangle and `items`, a letterbox-only fixture, the full-frame clip, `--no-layout`, and
+an odd-sized frame. Codex (round five) caught that `_snap_even` clamped an expanded edge onto
+an odd frame limit, so an odd-sized source could print a crop the spec then refuses (it now
+snaps inward), and a `total_frames == 0` source sampling twelve times; set aside as
+pre-existing and out of scope: image slides drop alpha instead of compositing onto the
+background (no crop involvement), and the contents card's font is sized by height only, so
+a narrow crop can push long titles off the right edge (the open item below).
 
 ### `vedit still`
 
@@ -378,7 +429,7 @@ note on stderr. Tests: `tests/test_snippet.py`.
 uv run pytest -k slides     # one area
 ```
 
-398 tests, about ten minutes (the OCR cases on real frames are ~20 s each) — they render real video through the actual CLI, so they catch
+425 tests, about eleven minutes (the OCR cases on real frames are ~20 s each) — they render real video through the actual CLI, so they catch
 flag-composition bugs that unit tests would not. Fixtures (a 30s clip with audio, a 30s
 silent clip, a 900x900 RGBA image) are built by ffmpeg once per session in `tests/conftest.py`.
 
@@ -391,6 +442,8 @@ tests/
   test_safety.py         # source protection, debris, dry-run estimates, probe/example
   test_silent_source.py  # videos with no audio stream
   test_transcribe.py     # verbose_json parsing, window offsets, fail-closed server errors
+  test_crop.py           # the crop: exact size, corner pixels, slides and captions laid out inside it, the plan line
+  test_layout.py         # border / side-panel detection: content_rect on profiles, the synthetic Teams and letterbox fixtures, probe wiring
   test_still.py          # exact ring/dim/crop pixels, arrow shaft/head/label pixels, output size, image input, the error table
   test_ocr.py            # tokens, line grouping, dedupe, the matcher, locate(), the dump; tesseract on an ffmpeg-drawn image
   test_ground.py         # the verdict logic on synthetic rows; CLI output order; text anchors through the CLI and sidecar

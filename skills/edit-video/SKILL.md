@@ -1,6 +1,6 @@
 ---
 name: edit-video
-description: Edit a video — remove sections, speed up slow passages, label them with floating text, add chapters and a contents card, fix quiet audio, and write a companion guide (with annotated screenshots) or summary from the transcript. Given a video with no or vague instructions, it surveys the recording and offers a menu of edits. Use when asked to cut, trim, shorten, speed up, caption, chapter, or clean up the sound of a recording (lecture, lab, screencast).
+description: Edit a video — remove sections, speed up slow passages, label them with floating text, add chapters and a contents card, crop off a Teams participant panel or black borders, fix quiet audio, and write a companion guide (with annotated screenshots) or summary from the transcript. Given a video with no or vague instructions, it surveys the recording and offers a menu of edits. Use when asked to cut, trim, shorten, speed up, caption, chapter, crop, or clean up the sound of a recording (lecture, lab, screencast, Teams meeting).
 argument-hint: <video-file> [instructions]
 allowed-tools: Bash, Read, Write
 ---
@@ -39,7 +39,24 @@ ffmpeg -hide_banner -vn -i lecture.mp4 -af loudnorm=I=-16:TP=-1.5:LRA=11:print_f
 ```
 
 You need the duration before you can write ranges. Silences under ~10 s are ordinary
-speech pauses; report the long ones. To learn what a long silence *is* (a download bar? a
+speech pauses; report the long ones.
+
+`vedit probe` also looks at a dozen frames for **black borders**. A Teams recording puts
+the shared screen in a letterboxed rectangle with the participants in a black column on
+the right; when the probe finds that shape it prints a `layout` line (the picture's
+rectangle, and what lies outside it — `small items` means a participant tile or a name
+label sits in the strip) and a `crop` line that is the exact JSON for the spec:
+
+```
+  layout    picture 1674x944 at 0,68; black outside it: top 68 px, right 246 px, bottom 68 px; small items in the right and bottom strips (a participant tile? a name label?)
+  crop      {"x": 0, "y": 68, "w": 1674, "h": 944}
+```
+
+Before offering the crop, grab one frame (below) and look at the strip it names: a
+participant tile, a name label or plain black confirms it; a toolbar or window edge
+running into the strip means the recording is not that shape and the crop would cut
+content — say which you saw. No `layout` line means the picture fills the frame; there
+is nothing to crop and no menu item for it. To learn what a long silence *is* (a download bar? a
 window being dragged?), grab a frame from inside it and look at it with `read`:
 
 ```bash
@@ -76,29 +93,34 @@ single pick and can choose only one edit.
    downloads, installs), 5x for everything shorter, listing them with original times. With a floating label over each
    stretch saying what is being skipped, or without.
 2. **Trim the start and end** — dead air before the talking starts or after it stops.
-3. **Chapters and a contents card** — needs a transcript; chapter markers plus a pasteable
+3. **Crop to the shared screen** — only when the probe printed a `layout` line and the
+   frame confirmed it. Cropping to the picture rectangle drops the participant column and
+   the black bars; say what is in the strip and the size the video becomes (1674x944
+   instead of 1920x1080, say). The spec takes the probe's `crop` line pasted as is. A
+   crop re-encodes the whole video, so the render takes as long as one with captions.
+4. **Chapters and a contents card** — needs a transcript; chapter markers plus a pasteable
    `0:00 Title` list, and optionally a contents card at the start.
-4. **Chapter titles on screen** — each chapter's name floats over the footage in a black
+5. **Chapter titles on screen** — each chapter's name floats over the footage in a black
    box (white text) for ~4 s at the chapter start (`"chapter_titles": true`). The audio
    never stops and no time is added. **Recommend this**; offer full-screen section slides
    only as the alternative, saying that slides insert a few silent seconds each and
    interrupt the flow.
-5. **Sound level** — report the measured LUFS. If it is well below −16, recommend
+6. **Sound level** — report the measured LUFS. If it is well below −16, recommend
    normalising and say how far off it is; if it is fine, say so and leave it out.
-6. **Floating captions** — a note over a moment of footage ("the menu moved in v4").
-7. **A written companion** (`.qmd`) — from the transcript: a **step-by-step guide with a
+7. **Floating captions** — a note over a moment of footage ("the menu moved in v4").
+8. **A written companion** (`.qmd`) — from the transcript: a **step-by-step guide with a
    screenshot at each step** (the control to click boxed and zoomed in on) if it is an
    instruction video, a **detailed summary** if it is a lecture (see "Written companion").
-8. **A Blackboard embed** — a paste-ready player snippet (`vedit snippet`) with the
-   chapter navigation inlined, plus the upload command for the video host. The upload
-   itself waits until the user has reviewed the render (see "Publishing").
-   Worth offering only when item 3 (chapters) is also taken.
-9. **Other one-offs** — an audio-only export (`.m4a`) for listening, a still frame for a
+9. **Publish it to Blackboard** — upload the render to R2, a hosted player page with the
+   chapter navigation, and the iframe snippet for the Blackboard item: that is the
+   `publish-video` skill (see "Publishing"). The upload and the deploy wait until the
+   user has reviewed the render. Worth offering only when item 4 (chapters) is also taken.
+10. **Other one-offs** — an audio-only export (`.m4a`) for listening, a still frame for a
    thumbnail, a smaller re-encoded copy for sharing. These are plain `ffmpeg` on the
    *finished* file and never touch the source.
 
 Only list what applies: a video with no long silences has no item 1, a video that is
-already at −16 has no item 5.
+already at −16 has no item 6, and one whose picture fills the frame has no item 3.
 
 ## Step 3 — read the transcript, if you need to know what is in it
 
@@ -134,6 +156,7 @@ Write a `.json` file. Every key is optional; include only what was asked for.
 | Key | Meaning |
 |---|---|
 | `cuts` | `[start, stop]` ranges to **remove**. |
+| `crop` | `{"x", "y", "w", "h"}` in source pixels — the probe's `crop` line, pasted. Applied once to the whole video after the cuts and speed-ups and before the captions; slides and the contents card are drawn inside it. All four must be even. |
 | `speed` | `{"range": [start, stop], "factor": N}`. `N > 1` speeds up. Pitch is preserved. |
 | `speed[].label` | Floating text over that sped-up stretch. **Prefer this to a slide** for marking speed-ups — it needs no timestamp of its own and does not lengthen the video. |
 | `text` | Floating captions: `{"range": [start, stop], "text": "..."}`, optional `position` (`top`, `middle`, `bottom`; default `bottom`). |
@@ -461,34 +484,28 @@ the dry-run estimate** — if they disagree, something is wrong; do not report s
 path. If there was nothing else to do while it rendered, run `vedit apply` in the
 foreground instead and skip the log.
 
-## Publishing — the Blackboard snippet
+## Publishing — hand off to `publish-video`
 
-If the user took the Blackboard embed option (or asks later), prepare the pieces —
-but **the upload waits until the user has reviewed the render**. Emit the snippet with
-the intended URL, print the upload command, and say both are ready once they have
-watched the result:
+If the user took the publish option (or asks later), the rest is the **`publish-video`**
+skill — `~/git_repos/pi_harness/skills/publish-video/SKILL.md` (pi: `/skill:publish-video`;
+Claude Code: `~/.claude/skills/publish-video`). Read it and follow it; do not improvise
+the hosting here. Its input is the rendered file: `vedit apply` embedded the chapters in
+it, and the skill's `make_page.py` reads them from the file, measures the aspect ratio,
+renders the player page into the Cloudflare Worker site, and writes the iframe snippet for
+the Blackboard item. Nothing is re-typed.
 
-```bash
-vedit snippet lecture-edited.mp4 --url "https://<video-host>/<course>/<name>.mp4" \
-  -o lecture-snippet.html
-# after the user has reviewed the render and said to publish:
-rclone copyto lecture-edited.mp4 <remote>:videos/<course>/<name>.mp4
-```
+What it needs from this run: the render, a **slug** for the page URL, and a spoken
+**title** — propose both from the file name and the first chapter while the render is
+still going, so the question is ready when the user is.
 
-Run the upload yourself only when the user has already seen the render and asks for the
-embed — a publish is outward-facing and theirs to trigger.
+**The hold rule carries over.** Prepare the page and the snippet at any time; the upload
+to R2 and the `wrangler deploy` happen only once the user has watched the render and said
+to publish — a publish is outward-facing and theirs to trigger.
 
-The rclone remote name and the public base URL are machine configuration, not part of
-this skill — if you do not know them, ask the user (or check their notes) rather than
-guessing a domain.
-
-The snippet is self-contained: a version-pinned Vidstack player with the chapters read
-from the rendered file's own metadata and inlined as a data: URI — nothing else to host,
-and pasting it into a Blackboard Ultra item (source view, `<>` in the editor) is the whole
-job. Print the snippet path and say to paste its contents. Never hand-edit the asset URLs
-or the base64 track; regenerate with `vedit snippet` instead. If the rclone remote
-is missing, still emit the snippet with the intended URL and hand the user the upload
-command — do not try to configure credentials yourself.
+`vedit snippet lecture-edited.mp4 --url …` still exists: it emits a self-contained Vidstack
+fragment for pasting the player *directly* into an LMS item. The Blackboard course does not
+use that route (the player is hosted at `resources.tmas.app` and framed, so `frame-ancestors`
+and the phantom-scrollbar fixes apply); reach for it only for an LMS with no hosted page.
 
 ## Common mistakes
 
@@ -504,10 +521,12 @@ command — do not try to configure credentials yourself.
 | Overlapping `speed` ranges | Rejected. Merge them into one entry. |
 | A `cut` and a `speed` over the same footage | The cut wins — that footage is removed, not sped up. |
 | Guessing the duration | Run `vedit probe` first. |
+| Working out a crop rectangle yourself (or with `cropdetect`) | `vedit probe` measured it over a dozen frames, ignoring the participant tile, and snapped it to even sizes. Paste its `crop` line. |
+| Cropping the video but not the guide's screenshots | The stills read the source, so the participant column is still in them. Give each `still` spec the same `crop`, or a `margin` crop, which excludes it anyway. |
 | Screenshots from the edited file | Its clock is not the transcript's — cuts and speed-ups have moved everything. Grab from the source. |
 | A screenshot at the transcript timestamp | Shows the moment *before* the click. Take the first screen change between that line and the next, plus a second. |
 | A guide as `.md` | The companion is a `.qmd` with a YAML header; the screenshots need a folder beside it. |
-| Chapters re-typed into an embed | `vedit snippet` reads them from the rendered file; regenerate, never hand-edit the base64. |
+| Chapters re-typed into an embed | The render carries them; `publish-video`'s `make_page.py` (and `vedit snippet`) read them from the file. Regenerate, never hand-edit the base64. |
 | Re-measuring highlight coordinates after a crop | Coordinates are always full-frame; the crop is applied last. Measure once, on the gridded full frame. |
 | A gridded frame or a `.check` file in the guide | The grid is for you. Embed the clean output; the `.check` twin stays out. |
 | Typing `x`/`y` for a link, a menu item, a file name | That is text: `"text": "RTools 4.5"` and OCR places the box. Every mis-placed box so far was a model estimating pixels. |
@@ -525,7 +544,8 @@ command — do not try to configure credentials yourself.
 | The `.json` sidecars listed as deletable clutter | Each is a screenshot's recipe, written automatically by `still`. They stay beside the images. |
 | Rewriting the `.qmd` when the linter reports issues | The rewrite reproduces them. `edit` the reported lines, nothing else. |
 | Deleting working files as a routine last step | Nothing is deleted by default. Name what can go in the report and wait for the user to review and ask. |
-| Uploading to the video host before the user has reviewed the render | Emit the snippet and print the upload command; the upload itself is the user's call. |
+| Uploading to the video host before the user has reviewed the render | Prepare the page and the snippet through `publish-video`; the upload and the deploy are the user's call. |
+| Pasting a `vedit snippet` fragment into a Blackboard item | The course's route is the hosted page plus an iframe — `publish-video`. The fragment is for an LMS with no hosted page. |
 | Composing `ffmpeg drawbox`/`crop` by hand | `vedit still` does it from a spec, checks the highlight is inside the crop, and verifies the output size. |
 | Five `read`s in one turn | Each is 1–2.5k tokens and you will mix up which picture was which. One or two per turn, and say what each showed. |
 | Looking back at an old frame | Once six newer images have arrived it is a placeholder. The note you wrote when you looked is what remains — so write it then. |
