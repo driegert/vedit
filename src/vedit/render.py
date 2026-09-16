@@ -42,6 +42,36 @@ AE_ENCODE = ["-c:v", "libx264"]
 FF_ENCODE = ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
 
 
+def _pieces_channels(info: MediaInfo) -> int:
+    """Channel count of every intermediate piece (the auto-editor spans and the slides).
+
+    auto-editor 29.3.1 corrupts MONO audio whenever it is asked for a lossless codec
+    (pcm_s16le, flac): the output has the right length but holds the first half of
+    the speech at half speed with every sample doubled -- a deep, unintelligible
+    voice. Teams records mono, so every lecture hit it the moment a finishing pass
+    (chapters, captions, a crop, a contents card) asked for the PCM intermediate.
+    Stereo sources and AAC output are fine, so a mono source goes through the
+    pieces as dual-mono stereo (`--audio-layout stereo`) and is folded back to one
+    channel at the final encode. Slides must match, or the concat refuses.
+    """
+    return 2 if info.channels == 1 else info.channels
+
+
+def _ae_lossless_audio(info: MediaInfo) -> list[str]:
+    """auto-editor's flags for the lossless intermediate, with the mono workaround."""
+    flags = ["-c:a", "pcm_s16le"]
+    if _pieces_channels(info) != info.channels:
+        flags += ["--audio-layout", "stereo"]
+    return flags
+
+
+def _downmix(info: MediaInfo) -> str | None:
+    """The filter that folds the dual-mono pieces back to the source layout, or None."""
+    if info.has_audio and _pieces_channels(info) != info.channels:
+        return f"aformat=channel_layouts={info.channel_layout}"
+    return None
+
+
 def _log(message: str, *, quiet: bool) -> None:
     if not quiet:
         print(message, file=sys.stderr, flush=True)
@@ -355,7 +385,7 @@ def _render_span(info: MediaInfo, spec: EditSpec, start: int, stop: int,
         extra.append((stop, info.total_frames))
 
     cmd = [auto_editor(), str(info.path), *_edit_flags(spec, info, (start, stop), extra),
-           *AE_ENCODE, *(["-c:a", "pcm_s16le"] if info.has_audio else ["-an"]),
+           *AE_ENCODE, *(_ae_lossless_audio(info) if info.has_audio else ["-an"]),
            "-o", str(dest), "--no-open", "--progress", "none"]
     run(cmd, what=f"rendering {start / float(info.fps):.2f}s-{stop / float(info.fps):.2f}s")
     if duration_of(dest) <= 0:
@@ -406,13 +436,15 @@ def _render_slide(slide: Slide, ref: MediaInfo, dest: Path, workdir: Path,
         filters += f"format={ref.pix_fmt}"
 
     cmd = [ffmpeg(), "-y", "-v", "error", *inputs]
+    channels = _pieces_channels(ref)
+    layout = {1: "mono", 2: "stereo"}.get(channels, f"{channels}c")
     if ref.has_audio:
         cmd += ["-f", "lavfi", "-i",
-                f"anullsrc=r={ref.sample_rate}:cl={ref.channel_layout}:d={slide.seconds}"]
+                f"anullsrc=r={ref.sample_rate}:cl={layout}:d={slide.seconds}"]
     cmd += ["-vf", filters, "-t", f"{slide.seconds}", "-r", f"{fps:g}",
             *FF_ENCODE, "-pix_fmt", ref.pix_fmt]
     if ref.has_audio:
-        cmd += ["-c:a", "pcm_s16le", "-ar", str(ref.sample_rate), "-ac", str(ref.channels)]
+        cmd += ["-c:a", "pcm_s16le", "-ar", str(ref.sample_rate), "-ac", str(channels)]
     else:
         cmd += ["-an"]
     cmd += ["-shortest", str(dest)]
@@ -437,23 +469,26 @@ def _concat(pieces: list[Path], out: Path, ref: MediaInfo, workdir: Path,
         # until then avoids a second generation of AAC.
         cmd += ["-c:a", "pcm_s16le", "-ar", str(ref.sample_rate)]
     else:
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(ref.sample_rate)]
+        cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(ref.sample_rate),
+                "-ac", str(ref.channels)]
     if not lossless_audio:
         cmd += ["-movflags", "+faststart"]
     cmd += [str(out)]
     run(cmd, what="joining segments")
 
 
-def _measure_loudness(path: Path) -> dict[str, str]:
+def _measure_loudness(path: Path, prefilter: str | None = None) -> dict[str, str]:
     """Pass one of EBU R128: measure the assembled audio.
 
     The analysis target is fixed rather than taken from the spec: the input_*
     figures do not depend on it, and loudnorm rejects an I outside -70..-5, which
-    a peak-mode target would be.
+    a peak-mode target would be. `prefilter` (the mono downmix) runs before the
+    meter so it measures what the output will carry: dual-mono stereo reads 3 dB
+    louder than the mono it folds back into.
     """
+    chain = ",".join(filter(None, [prefilter, "loudnorm=I=-24:TP=-1.5:LRA=11:print_format=json"]))
     proc = subprocess.run(
-        [ffmpeg(), "-hide_banner", "-i", str(path),
-         "-af", "loudnorm=I=-24:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+        [ffmpeg(), "-hide_banner", "-i", str(path), "-af", chain, "-f", "null", "-"],
         capture_output=True, text=True,
     )
     blob = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr, re.DOTALL)
@@ -464,7 +499,14 @@ def _measure_loudness(path: Path) -> dict[str, str]:
     return json.loads(blob.group(0))
 
 
-def _audio_filter(source: Path, audio: Audio, *, quiet: bool) -> str:
+def _audio_filter(source: Path, audio: Audio, *, quiet: bool,
+                  prefilter: str | None = None) -> str:
+    chain = _gain_filter(source, audio, quiet=quiet, prefilter=prefilter)
+    return ",".join(filter(None, [prefilter, chain]))
+
+
+def _gain_filter(source: Path, audio: Audio, *, quiet: bool,
+                 prefilter: str | None = None) -> str:
     """The measured normalisation filter for the chosen method.
 
     loudnorm is used to MEASURE (its gating and true-peak detection are exactly
@@ -487,7 +529,7 @@ def _audio_filter(source: Path, audio: Audio, *, quiet: bool) -> str:
     ceiling exactly. Up to MAX_LIMITING dB of limiting is allowed; past that the
     gain is capped as before, because squashing that much is not normalising.
     """
-    measured = _measure_loudness(source)
+    measured = _measure_loudness(source, prefilter)
     current, peak = float(measured["input_i"]), float(measured["input_tp"])
     if not (math.isfinite(current) and math.isfinite(peak)):
         raise VeditError(
@@ -556,11 +598,13 @@ def _finish(source: Path, out: Path, info: MediaInfo, spec: EditSpec,
     else:
         cmd += ["-c:v", "copy"]
 
+    downmix = _downmix(info)
     if normalize:
-        cmd += ["-af", _audio_filter(source, spec.audio, quiet=quiet),
+        cmd += ["-af", _audio_filter(source, spec.audio, quiet=quiet, prefilter=downmix),
                 "-c:a", "aac", "-b:a", "192k", "-ar", str(info.sample_rate)]
     elif info.has_audio:
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", str(info.sample_rate)]
+        cmd += (["-af", downmix] if downmix else []) + [
+            "-c:a", "aac", "-b:a", "192k", "-ar", str(info.sample_rate)]
     else:
         cmd += ["-an"]
 
@@ -688,7 +732,7 @@ def _render_to(info: MediaInfo, spec: EditSpec, out: Path, *, quiet: bool) -> No
         if not spec.slides and spec.toc_card is None:
             # Nothing to join, so auto-editor can write the assembly directly.
             _log("rendering (cuts and speed only)...", quiet=quiet)
-            audio = ["-c:a", "pcm_s16le"] if (finishing and info.has_audio) else []
+            audio = _ae_lossless_audio(info) if (finishing and info.has_audio) else []
             if not info.has_audio:
                 audio = ["-an"]
             run([auto_editor(), str(info.path), *_edit_flags(spec, info), *AE_ENCODE,

@@ -68,6 +68,7 @@ re-verify every row before trusting it, because the code is built around them.
 | `-preset` / `-crf` are misparsed as input filenames | `AE_ENCODE` vs `FF_ENCODE` exist for exactly this reason |
 | Default `--edit audio` fails on a video with no audio stream | `--edit none` is passed when `not info.has_audio` |
 | A v3 timeline referencing two different `src` files fails | `Failed to allocate buffer for new frame` — no multi-source timelines |
+| **Mono audio + a lossless codec (`-c:a pcm_s16le` / `flac`) comes out as the first half of the sound at half speed, sample-doubled** — a deep, unintelligible voice (2026-09-16, a 16 kHz mono Teams lecture; 48 kHz mono the same; stereo and AAC fine) | `_ae_lossless_audio` adds `--audio-layout stereo` for a mono source, slides match, and `_finish`/`_concat` fold back to mono; loudness is metered on the folded signal (dual-mono reads +3 dB). `tests/test_mono_audio.py` listens for the pitch |
 
 Bare integers are frames; vedit converts all spec times to frames via `MediaInfo.frame_at`
 so the arithmetic is exact.
