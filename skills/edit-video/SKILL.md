@@ -39,7 +39,8 @@ ffmpeg -hide_banner -vn -i lecture.mp4 -af loudnorm=I=-16:TP=-1.5:LRA=11:print_f
 ```
 
 You need the duration before you can write ranges. Silences under ~10 s are ordinary
-speech pauses; report the long ones.
+speech pauses; report the long ones — **except renders**: a 5–10 s silence right after the
+transcript says render, preview or knit is a render wait and is kept (see menu item 1).
 
 `vedit probe` also looks at a dozen frames for **black borders**. A Teams recording puts
 the shared screen in a letterboxed rectangle with the participants in a black column on
@@ -92,6 +93,19 @@ single pick and can choose only one edit.
 1. **Speed up the dead air** — 10x for any silence longer than 30 seconds (waits,
    downloads, installs), 5x for everything shorter, listing them with original times. With a floating label over each
    stretch saying what is being skipped, or without.
+
+   **Render waits are 5x, however short.** A silence that is a render — `quarto render`
+   or `quarto preview` in a terminal, the Render / Preview / Knit button in RStudio or
+   Positron, a long-running chunk — gets 5x with the label `5x - rendering`, even when it
+   is only 5–10 s (a pause that short would otherwise be left alone) and even when it runs
+   past 30 s (the 10x rule is for downloads and installs). A render is usually about ten
+   seconds, so the way to find them is the transcript: for every line that says render,
+   preview or knit, look for the silence that follows it (the detector's floor is 3 s) and
+   grab a frame from inside it — a terminal scrolling output, a spinner in the preview pane
+   or a blank browser tab confirms it. The range is that silence, which begins at the click
+   and ends when the presenter speaks again over the finished output. The presenter does
+   not talk during renders, so the silence list has them all; do not go looking for
+   narrated ones.
 2. **Trim the start and end** — dead air before the talking starts or after it stops.
 3. **Crop to the shared screen** — only when the probe printed a `layout` line and the
    frame confirmed it. Cropping to the picture rectangle drops the participant column and
@@ -517,6 +531,7 @@ and the phantom-scrollbar fixes apply); reach for it only for an LMS with no hos
 | Captioning footage you also cut | Rejected — the caption could never be seen. |
 | Two chapters inside one cut range | Rejected — they would collapse onto the same moment. |
 | `toc_card` with no `chapters` | Rejected. The card lists the chapters. |
+| A 10 s render skipped as a speech pause, or given 10x because it ran past 30 s | Renders are `5x - rendering` however short or long. Find them from the transcript's render / preview / knit lines, confirm with a frame from the silence. |
 | Using `speed` to remove something | Use `cuts`. A factor of 99999 is not a cut. |
 | Overlapping `speed` ranges | Rejected. Merge them into one entry. |
 | A `cut` and a `speed` over the same footage | The cut wins — that footage is removed, not sped up. |
