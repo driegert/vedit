@@ -29,7 +29,7 @@ from . import VeditError
 from .media import ffmpeg, probe
 
 DEFAULT_URL = os.environ.get(
-    "VEDIT_STT_URL", "http://lilripper:8552/v1/audio/transcriptions"
+    "VEDIT_STT_URL", "http://triplestuffed:8552/v1/audio/transcriptions"
 )
 DEFAULT_WINDOW = 1800.0   # ~80 s of server time per request at the measured ~23x
 WORKERS = 1               # the server handles one request at a time; parallel calls only queue
