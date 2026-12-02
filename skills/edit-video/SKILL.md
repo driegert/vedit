@@ -125,6 +125,10 @@ single pick and can choose only one edit.
 8. **A written companion** (`.qmd`) — from the transcript: a **step-by-step guide with a
    screenshot at each step** (the control to click boxed and zoomed in on) if it is an
    instruction video, a **detailed summary** if it is a lecture (see "Written companion").
+   **Skip the summary for a lecture that will go through `weave-lecture`** (a course
+   lecture with a `.qmd` deck): that pipeline writes its own summary after the render,
+   from the corrected notes (its `summarizer` stage). Still offer chapters (item 4):
+   the study guide and the summary cite them.
 9. **Publish it to Blackboard** — upload the render to R2, a hosted player page with the
    chapter navigation, and the iframe snippet for the Blackboard item: that is the
    `publish-video` skill (see "Publishing"). The upload and the deploy wait until the
